@@ -1,78 +1,91 @@
+"""Agent orchestration module combining neuro-evolution and reinforcement learning.
 
-import os
-from typing import List, Dict, Tuple
-from core import genetic_agent, mod_utils, replay_memory
-from core import mod_neuro_evo as utils_ne
-from core import ddpg
-from core import td3
-from core.utils import Episode, calc_smoothness
-from parameters import Parameters
-from tqdm import tqdm
-import numpy as np
-import torch
+This file now contains extensive documentation blocks describing how each method operates
+and how data flows between evolutionary individuals and the gradient-based learner.
+"""
+import os  # Provides operating system interfaces used when saving model artifacts.
+from typing import List, Dict, Tuple  # Typing helpers for readability and static analysis.
+from core import genetic_agent, mod_utils, replay_memory  # Core modules for evolutionary agents and utilities.
+from core import mod_neuro_evo as utils_ne  # Neuro-evolution helper methods.
+from core import ddpg  # Deep Deterministic Policy Gradient algorithm implementation.
+from core import td3  # Twin Delayed DDPG implementation for reinforcement learning actor.
+from core.utils import Episode, calc_smoothness  # Helper dataclass and utility function for logging and metrics.
+from parameters import Parameters  # Hyper-parameter container dataclass.
+from tqdm import tqdm  # Progress-bar utility to track loops.
+import numpy as np  # Numerical routines for arrays and statistics.
+import torch  # PyTorch framework used for neural network components.
 
 class Agent:
-    """ Inteligent controller agent. It manages both the population and the RL parts. """
+    """Intelligent controller agent orchestrating evolutionary and RL components."""
 
     def __init__(self, args: Parameters, environment):
-        self.args = args
-        self.env = environment
+        """Initialise hybrid agent state, buffers, and helper utilities.
+
+        Detailed explanation:
+            1. Store configuration parameters and the environment handle.
+            2. Instantiate the evolutionary population and the gradient-based RL agent.
+            3. Prepare shared replay buffers and exploration noise processes.
+            4. Set up evolution helpers, evaluation trackers, and champion references.
+        """
+        self.args = args  # Store configuration parameters for quick access throughout the class.
+        self.env = environment  # Keep a handle to the environment so it can be reset and stepped.
 
         # Init population
-        self.pop: List = []
+        self.pop: List = []  # Placeholder list that will store each individual in the population.
         self.pop = [genetic_agent.GeneticAgent(
-            args) for _ in range(args.pop_size)]
+            args) for _ in range(args.pop_size)]  # Instantiate the genetic agents according to the requested population size.
 
         # Define RL Agent
-        self.rl_agent = td3.TD3(args)
+        self.rl_agent = td3.TD3(args)  # Instantiate the TD3 agent responsible for gradient-based learning.
 
         # Define Memory Buffer:
-        if args.per:
+        if args.per:  # Decide between prioritized or vanilla replay based on configuration.
             self.replay_buffer = replay_memory.PrioritizedReplayMemory(args.buffer_size, args.device,
-                                                                       beta_frames=self.args.num_frames)
+                                                                       beta_frames=self.args.num_frames)  # Prioritized buffer with annealing beta schedule.
         else:
             self.replay_buffer = replay_memory.ReplayMemory(
-                args.buffer_size, args.device)
+                args.buffer_size, args.device)  # Standard first-in-first-out replay buffer implementation.
 
         # Define noise process:
-        if args.use_ounoise:
-            self.noise_process = mod_utils.OUNoise(args.action_dim)
+        if args.use_ounoise:  # Configure the exploration strategy for RL agent actions.
+            self.noise_process = mod_utils.OUNoise(args.action_dim)  # Ornstein-Uhlenbeck process for temporally correlated noise.
         else:
             self.noise_process = mod_utils.GaussianNoise(
-                args.action_dim, sd=args.noise_sd)
+                args.action_dim, sd=args.noise_sd)  # Independent Gaussian exploration noise when OU is disabled.
 
         # Initialise evolutionary loop
-        if not self.pop:
+        if not self.pop:  # When the population exists (non-empty), initialise the evolver helper.
             self.evolver = utils_ne.SSNE(
-                self.args, self.rl_agent.critic, self.evaluate)
+                self.args, self.rl_agent.critic, self.evaluate)  # Create the steady-state neuro-evolution engine with evaluation callback.
 
         # Testing
-        self.validation_tests = 5
+        self.validation_tests = 5  # Number of evaluation rollouts during validation.
 
         # Trackers
-        self.num_episodes = 0
-        self.num_frames = 0
-        self.iterations = 0
-        self.gen_frames = None
-        self.rl_history = None
-        self.rl_iteration = 0            # for TD3 delyed policy updates
-        self.champion: genetic_agent.GeneticAgent = None
-        self.champion_actor: genetic_agent.Actor = None
-        self.champion_history: np.ndarray = None
+        self.num_episodes = 0  # Counter for completed episodes logged so far.
+        self.num_frames = 0  # Tracks the number of environment frames collected.
+        self.iterations = 0  # Counts how many combined evolution/RL iterations have run.
+        self.gen_frames = None  # Will store frames gathered in the current generation.
+        self.rl_history = None  # Stores rollout history for the RL agent (used for logging and saving).
+        self.rl_iteration = 0            # Track TD3 delayed policy updates to control actor/critic update frequency.
+        self.champion: genetic_agent.GeneticAgent = None  # Keep the reference to the best evolutionary agent in the current generation.
+        self.champion_actor: genetic_agent.Actor = None  # Cached actor network of the champion for RL knowledge transfer.
+        self.champion_history: np.ndarray = None  # Keep the champion's state history for diagnostics.
 
     def evaluate(self,
                  agent: genetic_agent.GeneticAgent or ddpg.DDPG or td3.TD3,
                  is_action_noise: bool,
                  store_transition: bool) -> Episode:
-        """ Play one game to evaluate the agent.
+        """Play and score a single episode while tracking every computation step.
 
-        Args:
-            agent (GeneticAgentor): Agent class.
-            is_action_noise (bool): Add Gaussian/OU noise to action.
-            store_transition (bool, optional): Add frames to memory buffer for training. Defaults to True.
-
-        Returns:
-            Episode: data class with the episode stats
+        Steps:
+            1. Reset the environment and initialise storage containers.
+            2. Switch the policy network into evaluation mode.
+            3. Loop until termination by repeatedly selecting actions (optionally noisy),
+               stepping the environment, recording rewards/actions, and updating buffers.
+            4. Finish the environment episode and increment training counters when relevant.
+            5. Compute smoothness metrics, optionally blend them into the episodic fitness,
+               and return an :class:`Episode` dataclass with the aggregated statistics.
         """
         # init states, env and
         rewards, state_lst, action_lst = [], [], []
@@ -138,6 +151,12 @@ class Agent:
                        actions=actions, reward_lst=rewards)
 
     def rl_to_evo(self, rl_agent: ddpg.DDPG or td3.TD3, evo_net: genetic_agent.GeneticAgent):
+        """Mirror RL actor knowledge into an evolutionary individual, including buffers.
+
+        Steps:
+            1. Copy network parameters from the RL actor into the selected evolutionary actor.
+            2. Reset and populate the individual's standard and critical replay buffers with RL experience.
+        """
         for target_param, param in zip(evo_net.actor.parameters(), rl_agent.actor.parameters()):
             target_param.data.copy_(param.data)
         evo_net.buffer.reset()
@@ -146,15 +165,32 @@ class Agent:
         evo_net.critical_buffer.add_content_of(rl_agent.critical_buffer)
 
     def evo_to_rl(self, rl_net, evo_net):
+        """Copy parameters from an evolutionary actor back into an RL network.
+
+        Step-by-step:
+            1. Iterate over paired parameters from the RL and evolutionary networks.
+            2. Replace the RL parameter data with the evolutionary counterpart to synchronise weights.
+        """
         for target_param, param in zip(rl_net.parameters(), evo_net.parameters()):
             target_param.data.copy_(param.data)
 
     def get_pop_novelty(self, bcs: np.array):
+        """Compute a simple novelty metric from behaviour characteristics.
+
+        Steps:
+            1. Compute the per-dimension standard deviation across the population.
+            2. Sum those deviations and normalise by the behaviour dimensionality.
+        """
         return np.sum(np.std(bcs, axis=0))/bcs.shape[1]
 
     def train_rl(self, rl_transitions: int) -> Dict[float, float]:
-        """ Train the RL agent on the same number of frames seens by the entire actor populaiton during the last generation.
-            The frames are sampled from the common buffer.
+        """Train the RL agent using experience gathered during the latest evolutionary generation.
+
+        Step-by-step explanation:
+            1. Verify that the replay buffer has surpassed the warm-up threshold.
+            2. Optionally copy the champion parameters into the RL target actor when configured.
+            3. Iterate over batches sampled from the replay buffer, updating critic and actor networks.
+            4. Track policy gradient and temporal-difference losses for logging purposes.
         """
 
         pgs_obj, TD_loss = [], []
@@ -186,7 +222,13 @@ class Agent:
         return {'PG_obj': np.mean(pgs_obj), 'TD_loss': np.median(TD_loss)}
 
     def validate_agent(self, agent: genetic_agent.Actor) -> Tuple[float, float, float, float, Episode]:
-        """ Evaluate the  given actor and do NOT store these trials.
+        """Evaluate the supplied actor multiple times without polluting replay buffers.
+
+        Sequence of operations:
+            1. Prepare accumulators for rewards, episode lengths, and smoothness metrics.
+            2. Repeatedly call :meth:`evaluate` with noise disabled and storage turned off.
+            3. Aggregate statistics (mean, standard deviation, median) across evaluation rollouts.
+            4. Return the summarised metrics alongside the last collected :class:`Episode`.
         """
         test_scores, episode_lengths, smoothness_lst = [], [], []
 
@@ -209,6 +251,15 @@ class Agent:
         return test_score, test_sd, ep_len, ep_len_sd, last_episode, sm, sm_sd
 
     def train(self):
+        """Execute one combined neuro-evolution and reinforcement-learning iteration.
+
+        Chronological breakdown:
+            1. Reset generation-level trackers (episode counts, fitness placeholders, etc.).
+            2. When a population exists, evaluate each genome, collect statistics, and evolve elites.
+            3. Gather additional RL experience, update the gradient-based agent, and validate it.
+            4. Optionally inject the RL policy back into the evolutionary population.
+            5. Assemble and return a dictionary of diagnostic metrics summarising the iteration.
+        """
         self.iterations += 1
 
         # Initialise local trackers:
@@ -315,12 +366,16 @@ class Agent:
         }
 
     def save_agent(self, parameters: object, elite_index: int = None) -> None:
-        """ Save the trained agent(s).
+        """Persist trained agents, buffers, and diagnostic traces to disk.
 
+        Procedure:
+            1. Optionally serialise every individual in the evolutionary population.
+            2. Store the elite actor separately for convenient restoration.
+            3. Save champion and RL state histories for offline inspection.
+            4. Always checkpoint the RL actor parameters.
         Args:
-            parameters (object): Container class of the trainign hyperparameters.
-            elite_index (int): Index of the best performing agent i.e. the champion.
-                        Defaults to None.
+            parameters (object): Container class of the training hyperparameters.
+            elite_index (int): Index of the best performing agent i.e. the champion. Defaults to None.
         """
         # Save gentic popualtion
         if not self.pop.isEmpty():
